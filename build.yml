@@ -1,0 +1,247 @@
+name: Build NDS
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+      - '**.c'
+      - '**.h'
+      - 'install.py'
+      - 'desert_patch.py'
+      - 'menu_patch.py'
+      - 'gas_patch.py'
+      - 'depth_patch.py'
+      - 'v18_patch.py'
+      - 'v19_patch.py'
+      - 'watercanal_patch.py'
+      - 'memory_pack.py'
+      - 'derby_bsp_patch.py'
+      - 'icon.bmp'
+      - 'nitrofiles/**'
+      - 'music/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: devkitpro/devkitarm:20241104
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare and validate game sources (V50 verified source staging)
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/flatout-src"
+          mkdir -p "$RUNNER_TEMP/flatout-src"
+          export GAME_SRC="$RUNNER_TEMP/flatout-src"
+          python3 - <<'PY'
+          import os, pathlib, re, shutil, subprocess, sys
+          root = pathlib.Path.cwd()
+          dst = pathlib.Path(os.environ['GAME_SRC'])
+          required = ('extra42.h','extra42_data.h','main.c','audio.h','textures.h','cars.h','sounds.h',
+                      'images.h','carimgs.h','maps.h','forestatlas.h',
+                      'mappics.h','menuroom.h','skins.h','drivers.h','carinterior.h','desertdata.h','deserttown.h','track_menu_art.h','gasstation.h','gasstation_render.h','gasstation_art.h','arena_score.h','parkinglot.h','parkinglot_render.h','parkinglot_art.h','roof_metal.h','watercanal_data.h','watercanal_art.h','watercanal.h','derby_bsp.h','derby_bsp_data.h','derby_bsp_art.h','derby_bsp_render.h')
+          for folder in (root, root/'source'):
+              for pattern in ('*.c','*.h'):
+                  for p in sorted(folder.glob(pattern)):
+                      target = dst/p.name
+                      # Only main.c is a game translation unit. All other game
+                      # code is included through headers. Never compile host tests.
+                      if p.name == 'forestmap.h' or (p.suffix == '.c' and p.name != 'main.c'):
+                          print(f'Skipping non-ROM source: {p.name}')
+                          continue
+                      if target.exists() and target.read_bytes() != p.read_bytes():
+                          sys.exit(f'ERROR: Different copies of {p.name} in root and source/. Remove the stale copy.')
+                      shutil.copy2(p, target)
+          for name in required:
+              if not (dst/name).is_file():
+                  sys.exit(f'ERROR: Missing {name}')
+          def read(name):
+              return (dst/name).read_text(encoding='utf-8')
+          def write(name, data):
+              (dst/name).write_text(data, encoding='utf-8')
+          # The V6 ZIP provides four replacement headers and install.py in the repo root.
+          # Old main.c/driver/audio files are accepted; repair them only in staging.
+          patch = root/'install.py'
+          if not (root/'desert_patch.py').is_file():
+              sys.exit('ERROR: desert_patch.py missing. Upload the V9 ZIP files.')
+          if not (root/'menu_patch.py').is_file():
+              sys.exit('ERROR: menu_patch.py missing. Upload the V10 update files.')
+          if not (root/'gas_patch.py').is_file():
+              sys.exit('ERROR: gas_patch.py missing. Upload the V11 update files.')
+          if not (root/'depth_patch.py').is_file():
+              sys.exit('ERROR: depth_patch.py missing. Upload the V15 update files.')
+          if not patch.is_file():
+              sys.exit('ERROR: V9 install.py missing. Upload all files from the V9 ZIP.')
+          subprocess.run([sys.executable, str(patch), str(dst), '--check', '--staged'], check=True)
+          subprocess.run([sys.executable, str(patch), str(dst), '--staged'], check=True)
+          cars, skins, imgs, main, drivers, audio = map(read, ('cars.h','skins.h','carimgs.h','main.c','drivers.h','audio.h'))
+          def require(pattern, source, label):
+              if not re.search(pattern, source, re.M):
+                  sys.exit(f'ERROR: Missing or mismatched V9 data: {label}. Use the V9 headers and workflow together.')
+          require(r'^\s*#define\s+NCARDEF\s+30\b', cars, '30 CarDef entries')
+          require(r'^\s*#define\s+NCARPLAY\s+28\b', cars, '28 garage entries')
+          require(r'\bSK_COUNT\s*=\s*49\b', skins, '49 skins')
+          require(r'^#define ENGINE_ATLAS_BYTES 2048\b', skins, 'V6 engine atlas')
+          require(r'\bGL_RGB16\b', main, 'paletted engine texture')
+          require(r'\bglColorTableEXT\(0,0,16,0,0,engineAtlasPal\)', main, 'engine palette upload')
+          require(r'\bdrawCarInterior\(c,d,P,C,S,f100,lod\)', main, 'V6 interior render pass')
+          require(r'\bimgCarBig\s*\[28\]\s*\[6784\]', imgs, 'large garage images')
+          require(r'\bimgCarSmall\s*\[28\]\s*\[1728\]', imgs, 'small garage images')
+          require(r'\bskinData\s*\[\s*id\s*-\s*64\s*\]', main, 'separate driver skin ID range')
+          require(r'\b64\s*\+\s*dv->skin\[m3\]', main, 'driver skin assignment')
+          require(r'\bcarSel\s*\+\s*1\s*\)\s*%\s*NCARPLAY', main, 'garage navigation')
+          require(r'\bMD_VEXTER_XS\b', drivers, 'expanded driver model enum')
+          require(r'\bengModel\s*\[NCARDEF\]', audio, 'engine sample mapping')
+          require(r'\bDT_TRACK_DEF\b', main, 'Desert Town track data')
+          require(r'\bdtDrawScene\(\)', main, 'Desert Town render')
+          require(r'\bdtCollide\(&cars\[i\]\)', main, 'Desert Town collisions')
+          require(r'\bDESERT TOWN\b', main, 'Desert Town title')
+          require(r'\bDT_V9_PATCH\b', main, 'V9 map patch')
+          require(r'\bV10_MENU_STATS\b', main, 'V10 stats and menu patch')
+          require(r'\bv10HudTrack\(\)', main, 'V10 track menu')
+          require(r'\bV11_GAS_STATION\b', main, 'Gas Station arena')
+          require(r'\bV13_ARENA_MODES\b', main, 'Gas Station arena modes')
+          require(r'\bV21_WATER_CANAL\b', main, 'Water Canal 1 integration')
+          require(r'\bwcCollide\(&cars\[i\]\)', main, 'Water Canal collisions')
+          require(r'\bv10TrackOrder\[6\]', main, 'six race maps')
+          require(r'\bV14_PARKING_LOT\b', main, 'Parking Lot arena')
+          require(r'\bV15_MAP_DEPTH\b', main, 'V15 W-buffer')
+          require(r'\bV17_FO2_PHYSICS\b', main, 'V17 FO2 technical physics')
+          require(r'\bfo2Spec\[NCARDEF\]', cars, 'FO2 separate physics table')
+          require(r'\bV18_NEW_CARS\b', main, 'V18 new powertrain')
+          require(r'\bMD_SWITCHBLADE\b', drivers, 'V18 driver enum')
+          require(r'\bMD_LENTUS\b', drivers, 'V19 Lentus assignment')
+          require(r'\bV15_FOREST_SEAMS\b', read('maps.h'), 'V15 Forest and Harvest geometry')
+          require(r'\bdaDrawArena\(\)', main, 'V22 BSP arenas render')
+          require(r'\bdaBuild\(map\)', main, 'V22 arena setup')
+          require(r'\bgsFinishArena\(\)', main, 'score-based arena ending')
+          require(r'\bgsScoreHit\(', main, 'actual damage scoring')
+          require(r'\bgsCollide\(&cars\[i\]\)', main, 'Gas Station collision')
+          require(r'\bv10LapCross\(', main, 'V10 best lap timing')
+          require(r'\bdtLaneDistance2\(best,c->x,c->z\)', main, 'branch-aware road distance')
+          require(r'\bairNitroStep\(c\)', main, 'airborne nitro')
+          require(r'\bdtRampLip\(i,c->x,c->z\)', main, 'optional ramp launch')
+          for name, source in [('carVmax', main), ('modelHit', main), ('engHi', audio), ('engModel', audio)]:
+              m = re.search(r'\b'+name+r'\s*\[NCARDEF\]\s*=\s*\{([^}]+)\}', source)
+              if not m or len([x for x in m.group(1).split(',') if x.strip()]) != 30:
+                  sys.exit(f'ERROR: {name} must have 30 explicit entries.')
+          speed_values = re.search(r'\bcarVmax\s*\[NCARDEF\]\s*=\s*\{([^}]+)\}', main).group(1)
+          if any(float(x.strip().rstrip('fF')) <= 0 for x in speed_values.split(',') if x.strip()):
+              sys.exit('ERROR: Non-positive maximum speed in carVmax.')
+          # Retain the original workflow's compatibility fixes, but apply them
+          # only in the temporary copy and without duplicating declarations.
+          decl = r'(?m)^\s*static\s+int\s+texId\[TX_COUNT\]\s*,\s*curTex\s*=\s*-1\s*;'
+          main, count = re.subn(decl, '', main)
+          if count != 1:
+              sys.exit(f'ERROR: Expected one texId declaration, got {count}.')
+          main, count = re.subn(r'(?m)^(static int slotId\[8\])', r'static int texId[TX_COUNT], curTex=-1;\n\1', main)
+          if count != 1:
+              sys.exit('ERROR: Could not relocate texId before skinSetSlot.')
+          main = re.sub(r'\bfp\[', 'fprops[', main)
+          maps = re.sub(r'\bfp\[', 'fprops[', read('maps.h'))
+          audio = re.sub(r'\bunsigned char engHi\[', 'u16 engHi[', audio)
+          main = main.replace('V51 BUILD', 'V51 R'+os.environ.get('GITHUB_RUN_NUMBER','0'))
+          require(r'\bwcDrawRoad\(', read('watercanal.h'), 'V50 BSP render')
+          require(r'\bdaDrawFence\(', read('derby_bsp_render.h'), 'V50 perimeter fence')
+          require(r'\bv27FrameTicks\b', main, 'V50 FPS counter')
+          write('main.c', main)
+          write('maps.h', maps)
+          write('audio.h', audio)
+          print('V17 source preflight passed: separate FO2 technical physics and five map fixes.')
+          subprocess.run([sys.executable, str(root/'memory_pack.py'), str(dst)], check=True)
+          print('V21.1 lossless asset packing completed in staging.')
+          PY
+          sha256sum "$GAME_SRC"/{main.c,cars.h,skins.h,carimgs.h,drivers.h,audio.h,carinterior.h,desertdata.h,deserttown.h,watercanal.h,watercanal_data.h,derby_bsp.h,derby_bsp_data.h,derby_bsp_render.h}
+
+      - name: Prepare devkitPro ARM9 project
+        run: |
+          set -euo pipefail
+          TEMPLATE="$DEVKITPRO/examples/nds/templates/arm9"
+          test -f "$TEMPLATE/Makefile"
+          cp -r "$TEMPLATE" proj
+          mkdir -p proj/source
+          find proj/source -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          cp "$RUNNER_TEMP/flatout-src/main.c" "$RUNNER_TEMP/flatout-src/"*.h proj/source/
+          # Fail early if anything other than the game entry point is staged.
+          test "$(find proj/source -maxdepth 1 -type f -name '*.c' -printf '%f\n')" = main.c
+          echo 'ARM9 translation units: main.c (host tests excluded)'
+          python3 - <<'PY'
+          import pathlib,re,sys
+          p=pathlib.Path('proj/Makefile')
+          s=p.read_text().replace('-O3', '-O2')
+          # Preserve the template's link flags; add missing libraries only.
+          def fix(m):
+              line=m.group(0)
+              if '-lnds9' not in line:
+                  return line
+              for lib in ('-lfilesystem','-lfat'):
+                  if lib not in line.split():
+                      line=line.replace('-lnds9',lib+' -lnds9',1)
+              if '-lm' not in line.split():
+                  line+=' -lm'
+              return line
+          s=re.sub(r'(?m)^LIBS\s*[:+?]?=.*$',fix,s)
+          if not all(x in s for x in ('-lfilesystem','-lfat','-lnds9','-lm')):
+              sys.exit('ERROR: Unexpected devkitPro template library settings.')
+          p.write_text(s)
+          PY
+          mkdir -p proj/nitrofiles/music
+          if [[ -d nitrofiles ]]; then
+            cp -a nitrofiles/. proj/nitrofiles/
+          elif [[ -d music ]]; then
+            shopt -s nullglob
+            files=(music/*.bin)
+            if ((${#files[@]})); then cp "${files[@]}" proj/nitrofiles/music/; fi
+          fi
+          ls -lh proj/nitrofiles/music/
+
+      - name: Compile ARM9
+        run: |
+          set -euo pipefail
+          make -C proj TARGET=Flatout-DS clean
+          make -C proj TARGET=Flatout-DS
+          test -s proj/Flatout-DS.elf
+          "$DEVKITARM/bin/arm-none-eabi-size" proj/Flatout-DS.elf
+          "$DEVKITARM/bin/arm-none-eabi-size" -A proj/Flatout-DS.elf
+
+      - name: Package NDS with ARM7 and NitroFS
+        run: |
+          set -euo pipefail
+          ARM7_ELF="$DEVKITPRO/calico/bin/ds7_maine.elf"
+          if [[ ! -s "$ARM7_ELF" ]]; then ARM7_ELF="$DEVKITPRO/libnds/default.elf"; fi
+          if [[ ! -s "$ARM7_ELF" ]]; then echo 'ERROR: ARM7 binary not found'; exit 1; fi
+          NDSTOOL=$(command -v ndstool || true)
+          if [[ -z "$NDSTOOL" ]]; then NDSTOOL=$(find "$DEVKITPRO" -type f -name ndstool -perm -111 -print -quit); fi
+          test -n "$NDSTOOL"
+          # Use a valid 32x32 4bpp icon; keep a supplied icon.bmp if present.
+          if [[ -f icon.bmp ]]; then
+            cp icon.bmp proj/icon.bmp
+          else
+            python3 - <<'PYICON'
+          import base64, pathlib
+          pathlib.Path('proj/icon.bmp').write_bytes(base64.b64decode('Qk12AgAAAAAAAHYAAAAoAAAAIAAAACAAAAABAAQAAAAAAAACAAATCwAAEwsAABAAAAAQAAAA/wD/AP///wDK//8AiuL/ANPu8ADX270AZKveABVv7gCGi3QAUVdUAAAb/gAOGYUAFhYiABYUAAAPAAAAAAAAAAAMEAAAAAAAAAAAAAAAAABeyd7+8AAAAAAAAAAAAAAAGcvZiJmdmd3sEAAAAAAAABaqvIlJ/MmIWf+ZiP/wAABTqqyNVqqru/Qbz/yF2d3hgne9iIaqcTq5Gqqqx6qqqwF3fP+Cp7gqrxqnOqtnqnsFZ3d/knd9N38XfGqoE2psCDqnNpR3fEd/VnxnpFlcPAFqq5WEZ3xHbGZ7N3Jnf2sBaqe1VTp8U3c3dzdzZ3d8AVOqv/kqfIJ3Z6czeWqqPACBZ3evOqv3evensn8aqR8AGBQzSIJneqq2erqsFrtfAAz/2RgRhhEjNRZne5Ks/wAP/4gtEVEY34EVURhRIisAH/xjNRj/if8R+JiWmBYwAP/5YYGf/4yIFfn81gAAAAD/+WGF/ImYgR/5ycgQAAAA//kymBEZnvFf/PnJEAAAAP/5MogRhRGBX8/o2BAAAAD//DKIHvEVERGf6fQQAAAAj/9iiY/4EYER/8nCEAAAAI//Yx9c8R/////JlAAAAAAM/5YZ+PkZ/////0EAAAAAAf/DMpyf////6ckgAAAAAAD/+UIVn/7//pyREAAAAAAAD/+TIhaUWIiZEQAAAAAAAACf+TIiOIZoMRAAAAAAAAAAGf/GIzIzEREAAAAAAAAAAAAP/8giIRIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'))
+          PYICON
+          fi
+          rm -f proj/Flatout-DS.nds
+          "$NDSTOOL" -c proj/Flatout-DS.nds \
+            -9 proj/Flatout-DS.elf -7 "$ARM7_ELF" \
+            -b proj/icon.bmp 'Flatout DS V51;Public build;Homebrew' \
+            -d proj/nitrofiles
+          test -s proj/Flatout-DS.nds
+          ls -lh proj/Flatout-DS.nds
+
+      - name: Upload NDS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Flatout-DS-V51
+          path: proj/Flatout-DS.nds
+          if-no-files-found: error
